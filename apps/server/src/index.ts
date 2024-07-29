@@ -1,10 +1,10 @@
-import { createGameSocket } from "./controllers/game.controller";
-import { initApp } from "./server";
+import { createGameSocket } from "./realtime/game.controller";
+import { setupApp } from "./server";
 import { createServer } from "http";
 
 const port = parseInt(process.env.SERVER_PORT || "3001", 10);
 
-const app = initApp();
+const app = setupApp();
 const httpServer = createServer(app);
 createGameSocket(httpServer);
 

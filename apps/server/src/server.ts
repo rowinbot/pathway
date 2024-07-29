@@ -5,21 +5,27 @@ import cors from "cors";
 import { partyRouter } from "./controllers/party.controller";
 import { playerRouter } from "./controllers/player.controller";
 
-export const initApp = () => {
+export function setupApp(): Express.Application {
   const app = express();
+
+  // Setup App defaults
+  app.disable("x-powered-by");
+
+  // Global middlewares
+  app.use(morgan("dev"));
+  app.use(urlencoded({ extended: true }));
+  app.use(json());
+  app.use(
+    cors({
+      origin: [
+        process.env.WEB_HOST ?? "http://localhost:3000",
+        "https://admin.socket.io",
+      ],
+    })
+  );
+
+  // Routes
   app
-    .disable("x-powered-by")
-    .use(morgan("dev"))
-    .use(urlencoded({ extended: true }))
-    .use(json())
-    .use(
-      cors({
-        origin: [
-          process.env.WEB_HOST ?? "http://localhost:3000",
-          "https://admin.socket.io",
-        ],
-      })
-    )
     .use("/party", partyRouter)
     .use("/player", playerRouter)
     .get("/healthz", (_req, res) => {
@@ -27,4 +33,4 @@ export const initApp = () => {
     });
 
   return app;
-};
+}
