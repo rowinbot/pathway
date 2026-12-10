@@ -7,21 +7,6 @@
 - **Persistence / State**: Pathway is 100% in-memory (ephemeral player sessions, parties, and matches). There is **no database**, **no Redis**, and **no persistent volume** to dump or restore.
 - **Secrets Required**: None. Only public host/port/origin environment variables are needed.
 
-## Pre-Cutover Checklist on Fly.io
-
-Before touching DNS, confirm there is no hidden persistent state on Fly.io:
-
-```bash
-fly status -a pathway-server
-fly status -a pathway-web
-fly volumes list -a pathway-server
-fly volumes list -a pathway-web
-fly secrets list -a pathway-server
-fly secrets list -a pathway-web
-```
-
-Expected: zero volumes and zero unexpected secrets.
-
 ## Provisioning
 
 ### 1. Verify Prerequisites & Free Ports
@@ -84,19 +69,18 @@ If a CDN or proxy sits in front of Caddy, configure Caddy so `{client_ip}` is th
 
 (Confirm the main Caddyfile imports `/etc/caddy/sites/*.caddy` before validating.)
 
-## DNS Cutover (Zero Data Loss, Minimal Downtime)
+## DNS
 
-1. Lower DNS TTL for `pathway.rowinbot.com` and `pathway-api.rowinbot.com` to `60s` ahead of cutover (if currently high).
-2. Update DNS `A` (and `AAAA` if configured) records for both:
+1. Update DNS `A` (and `AAAA` if configured) records for both:
    - `pathway.rowinbot.com` -> the new host's public IP
    - `pathway-api.rowinbot.com` -> the new host's public IP
-   (Remove any Fly.io `CNAME` / `A` / `AAAA` records for those two hostnames, and the Fly `_acme-challenge` delegation CNAMEs if you issue certificates with a DNS challenge.)
-3. Watch Caddy acquire/serve TLS certificates for both domains:
+   (Remove stale `CNAME` records for those hostnames, including any `_acme-challenge` delegation CNAMEs if you issue certificates with a DNS challenge.)
+2. Watch Caddy acquire/serve TLS certificates for both domains:
    ```bash
    sudo journalctl -u caddy -f --since "5 minutes ago"
    ```
 
-## Post-Cutover Verification
+## Verification
 
 ```bash
 # 1. TLS + health checks
@@ -118,20 +102,3 @@ curl -sI -H "Origin: https://pathway.rowinbot.com" https://pathway-api.rowinbot.
 #    - Create a party, join from second browser, move to Team 2, start match, play a card
 #    - Confirm DevTools Network shows clean wss://pathway-api.rowinbot.com WebSocket upgrade and zero CSP errors
 ```
-
-## Rollback Plan
-
-- Keep both Fly.io apps (`pathway-web`, `pathway-server`) untouched (scaled or auto-start) for 24-48 hours post-cutover.
-- If any issue occurs on the new host, simply revert the `pathway.rowinbot.com` and `pathway-api.rowinbot.com` DNS records back to Fly.io (with `60s` TTL, rollback takes ~1 minute).
-- Note: Active in-progress matches are in-memory and will reset on cutover/rollback.
-
-## Fly.io Decommissioning (After 24-48h Clean Soak)
-
-Once the new host has served traffic cleanly and Fly metrics show zero remaining requests:
-
-```bash
-fly apps destroy pathway-web
-fly apps destroy pathway-server
-```
-
-Then remove the legacy `apps/server/fly.toml`, `apps/web/fly.toml`, and `deploy-app` scripts in a follow-up cleanup commit.

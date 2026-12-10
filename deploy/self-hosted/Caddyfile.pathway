@@ -3,6 +3,8 @@
 # If this runs behind a CDN or proxy, configure Caddy's trusted_proxies and
 # client_ip_headers so {client_ip} is the real visitor IP. The header_up line below
 # hands the apps a single client IP, which TRUST_PROXY=1 reads.
+# If your other vhosts use `bind`, use the same here, or Caddy opens a second listener
+# on :443 and splits connections between them.
 # Add a tls block if you use a DNS challenge for certificates.
 # Verify local ports 4100 (web) and 4101 (api) are free before enabling.
 
