@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import { buildBoard } from "./board";
 import { TeamI } from "./team";
 import {
+  getCardAtPos,
+  getCardsShuffled,
+  isMatchCodeValid,
   testNewSequencesForMovement,
   updateBoardStateFromNewSequences,
 } from "./match";
@@ -353,5 +356,31 @@ describe("updates board state from new sequence bounds", () => {
     expect(boardState[6][col].isPartOfASequence).toBe(true);
     expect(boardState[5][col].isPartOfASequence).toBe(true);
     expect(boardState[4][col].isPartOfASequence).toBe(false);
+  });
+});
+
+describe("board coordinate and deck security guards", () => {
+  it("returns null for out-of-bounds or non-integer board coordinates", () => {
+    expect(getCardAtPos(-1, 0)).toBeNull();
+    expect(getCardAtPos(0, 10)).toBeNull();
+    expect(getCardAtPos(1.5, 2)).toBeNull();
+    expect(getCardAtPos(Number.NaN, 0)).toBeNull();
+    expect(getCardAtPos(0, 0)).toBeNull(); // corner blank card
+    expect(getCardAtPos(0, 1)).not.toBeNull();
+  });
+
+  it("validates strict 4-character party codes", () => {
+    expect(isMatchCodeValid("P-A1B2")).toBe(true);
+    expect(isMatchCodeValid("P-")).toBe(false);
+    expect(isMatchCodeValid("P-123")).toBe(false);
+    expect(isMatchCodeValid("P-12345")).toBe(false);
+    expect(isMatchCodeValid("constructor")).toBe(false);
+  });
+
+  it("shuffles the full 104-card deck without losing or duplicating cards", () => {
+    const deck = getCardsShuffled();
+    expect(deck).toHaveLength(104);
+    const uniqueUids = new Set(deck.map((c) => c.uid));
+    expect(uniqueUids.size).toBe(104);
   });
 });

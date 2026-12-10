@@ -1,11 +1,14 @@
 ---
 import Game from "@/features/game/game.svelte";
 import Layout from "@/layouts/base-layout.astro";
-import invariant from "tiny-invariant";
+import { isMatchCodeValid } from "game-logic";
 
-const { gameId } = Astro.params;
+const rawGameId = Astro.params.gameId;
+const gameId = rawGameId ? rawGameId.trim().toUpperCase() : "";
 
-invariant(gameId, "Game ID is required");
+if (!isMatchCodeValid(gameId)) {
+  return Astro.redirect("/game");
+}
 ---
 
 <Layout title={gameId + " | Pathway"}>

@@ -1,4 +1,5 @@
-import { Match, MatchPlayer, partyJoinStatus } from "@/interfaces/match";
+import { Match, MatchPlayer } from "@/interfaces/match";
+import { generateSecureCode } from "@/utils/security";
 import type {
   Movement,
   Player,
@@ -24,23 +25,43 @@ import {
   updateBoardStateFromNewSequences,
   updateTeamSequencesCountFromNewSequenceBounds,
   updatePlayersPositionsBasedOnTeams,
+  isValidBoardCoord,
+  isValidTeam,
 } from "game-logic";
 import { getPlayer } from "./player.service";
 
-const codeToMatch = {} as Record<Match["code"], Match>;
+const MAX_MATCHES = 10_000;
+const MATCH_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 
-export function createMatch(owner: MatchPlayer) {
+const codeToMatch = new Map<Match["code"], Match>();
+const matchLastActivity = new Map<Match["code"], number>();
+
+export function createMatch(owner: MatchPlayer): Match | null {
+  const now = Date.now();
+  if (codeToMatch.size >= MAX_MATCHES) {
+    cleanupStaleMatches(now);
+    if (codeToMatch.size >= MAX_MATCHES) {
+      return null;
+    }
+  }
+
+  const code = generateUniqueMatchCode();
+  if (!code) {
+    return null;
+  }
+
   const match: Match = {
-    code: generateMatchCode(),
+    code,
     started: false,
-    owner: owner,
+    owner,
     players: [owner],
     matchState: null,
     winner: null,
     config: { ...DEFAULT_ROOM_CONFIG },
   };
 
-  codeToMatch[match.code] = match;
+  codeToMatch.set(match.code, match);
+  matchLastActivity.set(match.code, now);
 
   return match;
 }
@@ -50,45 +71,56 @@ export function setMatchWinner(matchCode: string, winner: TeamI | null) {
   if (!match) return;
 
   match.winner = winner;
+  matchLastActivity.set(matchCode, Date.now());
   return match;
 }
 
 export function deleteMatch(code: string) {
-  delete codeToMatch[code];
+  codeToMatch.delete(code);
+  matchLastActivity.delete(code);
 }
 
 export function testAndApplyMatchPlayerMovement(
   matchCode: string,
   playerId: string,
-  movement: Movement
+  movement: Pick<Movement, "row" | "col">
 ): {
   isMovementValid: boolean;
   newSequences: NewSequenceBounds[];
   card: Card | null;
   nextCard: Card | null;
 } {
+  const invalidResult = {
+    isMovementValid: false,
+    newSequences: [] as NewSequenceBounds[],
+    card: null,
+    nextCard: null,
+  };
+
+  if (!isValidBoardCoord(movement.row) || !isValidBoardCoord(movement.col)) {
+    return invalidResult;
+  }
+
   const match = getMatchByCode(matchCode);
   const matchState = match?.matchState;
 
-  if (!matchState || match.winner !== null)
-    return {
-      isMovementValid: false,
-      newSequences: [],
-      card: null,
-      nextCard: null,
-    };
+  if (!matchState || match.winner !== null) {
+    return invalidResult;
+  }
 
-  const matchPlayer = getMatchPlayer(matchCode, playerId)!;
+  const matchPlayer = getMatchPlayer(matchCode, playerId);
+  if (!matchPlayer) {
+    return invalidResult;
+  }
+
   const playerHand = matchState.playerHands[playerId];
+  if (!playerHand) {
+    return invalidResult;
+  }
 
-  if (matchState.currentTurn.turnPlayerId !== playerId)
-    // Not their turn
-    return {
-      isMovementValid: false,
-      newSequences: [],
-      card: null,
-      nextCard: null,
-    };
+  if (matchState.currentTurn.turnPlayerId !== playerId) {
+    return invalidResult;
+  }
 
   const matchingCardI = getMatchingHandCardIndexToPositionInBoard(
     matchState.boardState,
@@ -98,14 +130,9 @@ export function testAndApplyMatchPlayerMovement(
     movement.col
   );
 
-  if (matchingCardI === null)
-    // Invalid movement
-    return {
-      isMovementValid: false,
-      newSequences: [],
-      card: null,
-      nextCard: null,
-    };
+  if (matchingCardI === null) {
+    return invalidResult;
+  }
 
   const card = playerHand.cards[matchingCardI];
 
@@ -113,7 +140,7 @@ export function testAndApplyMatchPlayerMovement(
   playerHand.cards.splice(matchingCardI, 1);
 
   // Add another card to player's hand
-  const nextCard = getNextCardInDeck(matchState, matchPlayer);
+  const nextCard = getNextCardInDeck(matchState);
 
   if (nextCard) {
     playerHand.cards.push(nextCard);
@@ -144,6 +171,8 @@ export function testAndApplyMatchPlayerMovement(
     newSequences
   );
 
+  matchLastActivity.set(matchCode, Date.now());
+
   return {
     isMovementValid: true,
     newSequences,
@@ -168,18 +197,19 @@ export function nextMatchTurn(code: string) {
   };
 
   match.matchState.currentTurn = nextTurn;
+  matchLastActivity.set(code, Date.now());
 
   return nextTurn;
 }
 
 export function getMatchByCode(code: string): Match | null {
-  return codeToMatch[code] ?? null;
+  return codeToMatch.get(code) ?? null;
 }
 
 export function startMatch(matchCode: string): boolean {
   const match = getMatchByCode(matchCode);
 
-  if (!match) {
+  if (!match || match.started || match.winner !== null) {
     return false;
   }
 
@@ -190,7 +220,10 @@ export function startMatch(matchCode: string): boolean {
     const cards: Card[] = [];
 
     for (let i = 0; i < CARDS_PER_PLAYER; i++) {
-      cards.push(cardsDeck.pop()!);
+      const drawn = cardsDeck.pop();
+      if (drawn) {
+        cards.push(drawn);
+      }
     }
 
     playerHands[player.id] = {
@@ -214,6 +247,7 @@ export function startMatch(matchCode: string): boolean {
       [TeamI.Three]: 0,
     },
   };
+  matchLastActivity.set(matchCode, Date.now());
 
   return true;
 }
@@ -246,28 +280,55 @@ export function movePlayerToTeam(
   matchCode: string,
   playerId: string,
   team: TeamI
-) {
+): boolean {
+  if (!isValidTeam(team)) {
+    return false;
+  }
+
   const match = getMatchByCode(matchCode);
 
-  if (!match) {
-    return null;
+  if (!match || match.started || match.winner !== null) {
+    return false;
   }
 
   const matchPlayer = getMatchPlayer(matchCode, playerId);
 
   if (!matchPlayer) {
-    return null;
+    return false;
   }
 
   matchPlayer.team = team;
+  matchLastActivity.set(matchCode, Date.now());
+  return true;
 }
 
-// Utilities below 👇
+export function cleanupStaleMatches(now = Date.now()): number {
+  let removed = 0;
+  for (const [code, lastSeen] of matchLastActivity.entries()) {
+    if (now - lastSeen > MATCH_IDLE_TTL_MS) {
+      codeToMatch.delete(code);
+      matchLastActivity.delete(code);
+      removed++;
+    }
+  }
+  return removed;
+}
 
-function generateMatchCode() {
-  const rand = Math.random() + 1; // to avoid 0
+export function resetMatchStore(): void {
+  codeToMatch.clear();
+  matchLastActivity.clear();
+}
 
-  return "M-" + rand.toString(36).substring(2, 6).toLocaleUpperCase(); // e.g P-PZB2
+// Utilities
+
+function generateUniqueMatchCode(): string | null {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const code = generateSecureCode("M", 4);
+    if (!codeToMatch.has(code)) {
+      return code;
+    }
+  }
+  return null;
 }
 
 /**
@@ -276,8 +337,9 @@ function generateMatchCode() {
  * When match is not provided, the player is taken as the owner and assigned to `TeamI.One`.
  */
 export function newMatchPlayerObj(player: Player, match?: Match): MatchPlayer {
-  const matchPlayer = {
-    ...player,
+  const matchPlayer: MatchPlayer = {
+    id: player.id,
+    nickname: player.nickname,
     isOwner: false,
     isConnected: false,
     team: TeamI.One,
@@ -302,31 +364,29 @@ export function newMatchPlayerObj(player: Player, match?: Match): MatchPlayer {
   return matchPlayer;
 }
 
-function getNextCardInDeck(
-  matchState: MatchState,
-  player: MatchPlayer
-): Card | null {
-  const nextCard = matchState.cardsDeck.pop();
+function getNextCardInDeck(matchState: MatchState): Card | null {
+  while (matchState.cardsDeck.length > 0) {
+    const nextCard = matchState.cardsDeck.pop();
+    if (!nextCard) {
+      return null;
+    }
 
-  if (!nextCard) {
-    return null;
-  }
+    if (cardIsJack(nextCard)) {
+      return nextCard;
+    }
 
-  if (cardIsJack(nextCard)) {
-    return nextCard;
-  }
+    for (let row = 0; row < staticBoardRows.length; row++) {
+      const rowCols = staticBoardRows[row];
 
-  for (let row = 0; row < staticBoardRows.length; row++) {
-    const rowCols = staticBoardRows[row];
+      for (let col = 0; col < rowCols.length; col++) {
+        const cardAtPos = rowCols[col];
+        const isPositionFree = matchState.boardState[row][col].team === null;
 
-    for (let col = 0; col < rowCols.length; col++) {
-      const cardAtPos = rowCols[col];
-      const isPositionFree = matchState.boardState[row][col].team === null;
-
-      if (typeof cardAtPos === "symbol") continue;
-      else if (isPositionFree && cardAtPos.id === nextCard.id) return nextCard;
+        if (typeof cardAtPos === "symbol") continue;
+        if (isPositionFree && cardAtPos.id === nextCard.id) return nextCard;
+      }
     }
   }
 
-  return getNextCardInDeck(matchState, player);
+  return null;
 }

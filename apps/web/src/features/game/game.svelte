@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { loadPlayer } from "@/utils/services/player.service";
+  import {
+    getPlayerToken,
+    loadPlayer,
+  } from "@/utils/services/player.service";
   import { type Socket, io } from "socket.io-client";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import type {
     BoardState,
     Player,
@@ -66,10 +69,16 @@
     try {
       socket = io(import.meta.env.PUBLIC_SERVER_SOCKET_URL, {
         autoConnect: false,
-        extraHeaders: {
-          "x-player-id": player.id,
-          "x-party-code": gameId,
+        auth: {
+          playerId: player.id,
+          token: getPlayerToken(),
+          partyCode: gameId,
         },
+      });
+
+      socket.on("connect_error", () => {
+        notifications.danger("Connection rejected or failed");
+        goBackHome();
       });
 
       socket.on("disconnect", () => {
@@ -187,7 +196,14 @@
       });
 
       socket.connect();
-    } catch (err) {}
+    } catch (err) {
+      notifications.danger("Failed to connect to game server");
+      goBackHome();
+    }
+  });
+
+  onDestroy(() => {
+    socket?.disconnect();
   });
 
   function emitTurnNotification(currentTurnPlayerId: string) {

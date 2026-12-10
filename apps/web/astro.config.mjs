@@ -1,9 +1,7 @@
 import { defineConfig } from "astro/config";
 import svelte from "@astrojs/svelte";
 import solidJs from "@astrojs/solid-js";
-
 import node from "@astrojs/node";
-import autoprefixer from "autoprefixer";
 
 const DEFAULT_PORT = 3000;
 

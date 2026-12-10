@@ -1,6 +1,9 @@
 {
   "compilerOptions": {
-    "lib": ["ES2015"],
+    "declaration": false,
+    "declarationMap": false,
+    "target": "ES2022",
+    "lib": ["ES2022"],
     "module": "CommonJS",
     "outDir": "./dist",
     "rootDir": "./src",

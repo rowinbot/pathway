@@ -1,9 +1,9 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "globalDependencies": ["**/.env.*local"],
-  "pipeline": {
+  "tasks": {
     "build": {
-      "outputs": [".dist/**"]
+      "outputs": ["dist/**"]
     },
     "lint": {},
     "test": {},

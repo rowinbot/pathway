@@ -5,14 +5,14 @@
   "type": "module",
   "main": "./index.ts",
   "scripts": {
-    "test": "vitest"
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "tsconfig": "workspace:*",
-    "uuid": "^9.0.0",
-    "vitest": "^0.31.1"
+    "uuid": "^14.0.3"
   },
   "devDependencies": {
-    "@types/uuid": "^9.0.1"
+    "vitest": "^5.1.2"
   }
 }

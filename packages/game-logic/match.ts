@@ -1,4 +1,4 @@
-import { BoardPosition, BoardState, HALF_BOARD } from "./board";
+import { BOARD_SIZE, BoardPosition, BoardState, HALF_BOARD } from "./board";
 import {
   Card,
   CardNumber,
@@ -99,7 +99,16 @@ export interface NewSequenceBounds {
 
 // Utilities below 👇
 
-const MATCH_CODE_REGEX = /^P-[0-9a-zA-Z]{0,4}$/;
+const MATCH_CODE_REGEX = /^P-[0-9A-Z]{4}$/;
+
+export function isValidBoardCoord(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value < BOARD_SIZE
+  );
+}
 
 export const DEFAULT_ROOM_CONFIG: MatchConfig = {
   turnTimeLimitSeconds: 30,
@@ -115,7 +124,7 @@ export const CARDS_PER_PLAYER = 7;
 export const MAX_MATCH_TIME_SECONDS = 60 * 60; // 1 hour
 
 export function isMatchCodeValid(code: string): boolean {
-  return MATCH_CODE_REGEX.test(code);
+  return typeof code === "string" && MATCH_CODE_REGEX.test(code);
 }
 
 export function getMatchingPlayerHandCardIndexForCard(
@@ -138,6 +147,8 @@ export function getMatchingPlayerHandCardIndexForCard(
 }
 
 export function getCardAtPos(row: number, col: number): Card | null {
+  if (!isValidBoardCoord(row) || !isValidBoardCoord(col)) return null;
+
   const cardAtPos = staticBoardRows[row][col];
   const isEmptyCard = typeof cardAtPos === "symbol";
 
@@ -247,10 +258,39 @@ export function getMatchTeamsPlayers(matchPlayers: MatchPlayer[]) {
   return getTeamsPlayers(matchPlayers);
 }
 
+function secureRandomInt(maxExclusive: number): number {
+  if (maxExclusive <= 1) return 0;
+
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.getRandomValues === "function"
+  ) {
+    const maxUint32 = 0xffffffff;
+    const limit = maxUint32 - ((maxUint32 + 1) % maxExclusive);
+    const buffer = new Uint32Array(1);
+    let value: number;
+    do {
+      globalThis.crypto.getRandomValues(buffer);
+      value = buffer[0];
+    } while (value > limit);
+    return value % maxExclusive;
+  }
+
+  return Math.floor(Math.random() * maxExclusive);
+}
+
+/**
+ * Fisher-Yates shuffle using CSPRNG rejection sampling for uniform card distribution.
+ */
 export function getCardsShuffled(): Card[] {
   const cards = getCards();
 
-  return cards.sort(() => Math.random() - 0.5);
+  for (let i = cards.length - 1; i > 0; i--) {
+    const j = secureRandomInt(i + 1);
+    [cards[i], cards[j]] = [cards[j], cards[i]];
+  }
+
+  return cards;
 }
 
 export function findNewSequenceFromPosition(
