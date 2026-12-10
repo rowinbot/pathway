@@ -9,6 +9,10 @@ export enum TeamI {
   Three = 2,
 }
 
+export function isValidTeam(value: unknown): value is TeamI {
+  return value === TeamI.One || value === TeamI.Two || value === TeamI.Three;
+}
+
 export interface TeamPlayer extends Player {
   team: TeamI;
 }

@@ -1,4 +1,8 @@
-import { getCurrentPlayer } from "@/helpers/player.helpers";
+import {
+  authenticateSocketPlayer,
+  PLAYER_ID_HEADER,
+  PLAYER_TOKEN_HEADER,
+} from "@/helpers/player.helpers";
 import {
   getMatchByCode,
   getMatchPlayer,
@@ -19,6 +23,14 @@ import {
 } from "@/services/party.service";
 import { getSingleHeaderValue } from "@/utils/misc";
 import {
+  getAllowedOrigins,
+  isValidMovementPayload,
+  isValidNewMatchMode,
+  normalizePartyCode,
+  sanitizeForLog,
+} from "@/utils/security";
+import {
+  isValidTeam,
   MAX_MATCH_TIME_SECONDS,
   Match,
   Party,
@@ -39,7 +51,6 @@ import {
   MatchCouldNotStartReason,
   NewMatchCouldNotStartReason,
 } from "game-logic/realtime";
-import { instrument } from "@socket.io/admin-ui";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -55,68 +66,101 @@ type AppSocket = Socket<
   SocketData
 >;
 
-const matchCodeToStaleGameTimer = {} as Record<Match["code"], NodeJS.Timeout>;
-const matchCodeToTurnTimer = {} as Record<Match["code"], NodeJS.Timeout>;
+const MAX_HTTP_BUFFER_SIZE = 16 * 1024;
+const SOCKET_RATE_WINDOW_MS = 10_000;
+const SOCKET_MAX_EVENTS_PER_WINDOW = 40;
+
+const matchCodeToStaleGameTimer = new Map<Match["code"], NodeJS.Timeout>();
+const matchCodeToTurnTimer = new Map<Match["code"], NodeJS.Timeout>();
+
+function extractSocketString(
+  authValue: unknown,
+  headerValue: string | string[] | undefined
+): string | undefined {
+  if (typeof authValue === "string" && authValue.length > 0) {
+    return authValue;
+  }
+  return getSingleHeaderValue(headerValue);
+}
 
 /**
  * Sets up the game Socket.io server and the match join logic.
- * Everything else is hooked up here but must be implemented/abstracted away from here.
  */
-export function createGameSocket(httpServer: HttpServer) {
+export function createGameSocket(httpServer: HttpServer): AppServer {
   const io: AppServer = new Server(httpServer, {
+    maxHttpBufferSize: MAX_HTTP_BUFFER_SIZE,
     cors: {
-      origin: [
-        process.env.WEB_HOST ?? "http://localhost:3000",
-        "https://admin.socket.io",
-      ],
-      credentials: true,
+      origin: getAllowedOrigins(),
+      methods: ["GET", "POST"],
     },
   });
 
-  instrument(io, {
-    auth: false,
-    mode: "development",
+  io.use((socket, next) => {
+    const auth = (socket.handshake.auth ?? {}) as Record<string, unknown>;
+    const rawPartyCode = extractSocketString(
+      auth.partyCode,
+      socket.handshake.headers["x-party-code"]
+    );
+    const playerId = extractSocketString(
+      auth.playerId,
+      socket.handshake.headers[PLAYER_ID_HEADER]
+    );
+    const token = extractSocketString(
+      auth.token,
+      socket.handshake.headers[PLAYER_TOKEN_HEADER]
+    );
+
+    const partyCode = normalizePartyCode(rawPartyCode);
+    if (!partyCode) {
+      return next(new Error("Invalid party code"));
+    }
+
+    const player = authenticateSocketPlayer(playerId, token);
+    if (!player) {
+      return next(new Error("Unauthorized"));
+    }
+
+    socket.data.playerId = player.id;
+    socket.data.matchCode = null;
+    (socket.data as SocketData & { partyCode?: string }).partyCode = partyCode;
+    return next();
   });
 
   io.on("connection", (socket) => {
-    const partyCode = getSingleHeaderValue(
-      socket.handshake.headers["x-party-code"]
-    );
+    const partyCode = (socket.data as SocketData & { partyCode?: string })
+      .partyCode;
+    const playerId = socket.data.playerId;
 
-    console.log(
-      `[Attempt to join] ${getSingleHeaderValue(
-        socket.handshake.headers["x-player-id"]
-      )} -> ${getSingleHeaderValue(socket.handshake.headers["x-party-code"])}`
-    );
-
-    if (!partyCode) {
-      return socket.disconnect();
+    if (!partyCode || !playerId) {
+      return socket.disconnect(true);
     }
 
-    const player = getCurrentPlayer(
-      getSingleHeaderValue(socket.handshake.headers["x-player-id"])
-    );
-
-    if (!player) {
-      return socket.disconnect();
-    }
-
-    console.log(
-      `[New connection] successfully joined ${partyCode} as ${player.id}`
-    );
-    // Header x-party-code
     const party = getPartyByCode(partyCode);
     const match = getPartyLastMatch(partyCode);
-    const partyJoinStatus = joinParty(partyCode, player);
+    const player = { id: playerId, nickname: "" };
+
+    console.log(
+      `[Attempt to join] ${sanitizeForLog(playerId)} -> ${sanitizeForLog(partyCode)}`
+    );
+
+    const partyJoinStatus =
+      party && match ? joinParty(partyCode, player) : PartyJoinStatus.NOT_FOUND;
 
     // Let the client know the match join status.
     socket.emit(ServerToClientEvent.PARTY_JOIN, partyJoinStatus);
 
     if (!party || !match || partyJoinStatus !== PartyJoinStatus.SUCCESS) {
-      return socket.disconnect();
+      return socket.disconnect(true);
     }
 
-    const matchPlayer = getMatchPlayer(match.code, player.id)!;
+    const matchPlayer = getMatchPlayer(match.code, playerId);
+    if (!matchPlayer) {
+      return socket.disconnect(true);
+    }
+
+    console.log(
+      `[New connection] joined ${sanitizeForLog(partyCode)} as ${sanitizeForLog(playerId)}`
+    );
 
     // Join the room for this match.
     socket.join(partyCode);
@@ -126,13 +170,13 @@ export function createGameSocket(httpServer: HttpServer) {
       socket.emit(
         ServerToClientEvent.PARTY_STATE,
         match.matchState.boardState,
-        match.matchState.playerHands[player.id],
+        match.matchState.playerHands[playerId],
         match.matchState.currentTurn,
         match.winner
       );
     }
 
-    updatePartyPlayerConnected(party.code, player.id, true);
+    updatePartyPlayerConnected(party.code, playerId, true);
 
     io.to(party.code).emit(
       ServerToClientEvent.PARTY_CONFIG_UPDATED,
@@ -147,6 +191,35 @@ export function createGameSocket(httpServer: HttpServer) {
     onPlayerConnected(party, matchPlayer.id, socket, io);
     setupClientToServerEvents(party, matchPlayer.id, socket, io);
   });
+
+  return io;
+}
+
+export function clearAllGameTimers(): void {
+  for (const timer of matchCodeToTurnTimer.values()) {
+    clearTimeout(timer);
+  }
+  matchCodeToTurnTimer.clear();
+
+  for (const timer of matchCodeToStaleGameTimer.values()) {
+    clearTimeout(timer);
+  }
+  matchCodeToStaleGameTimer.clear();
+}
+
+function createSocketRateLimiter() {
+  let windowStart = Date.now();
+  let count = 0;
+
+  return function allowEvent(): boolean {
+    const now = Date.now();
+    if (now - windowStart >= SOCKET_RATE_WINDOW_MS) {
+      windowStart = now;
+      count = 0;
+    }
+    count++;
+    return count <= SOCKET_MAX_EVENTS_PER_WINDOW;
+  };
 }
 
 function onPlayerConnected(
@@ -155,21 +228,22 @@ function onPlayerConnected(
   socket: AppSocket,
   io: AppServer
 ) {
-  let matchCode = party.matchesCodes[party.matchesCodes.length - 1];
-  const player = getMatchPlayer(
-    party.matchesCodes[party.matchesCodes.length - 1],
-    playerId
-  )!;
+  const matchCode = getPartyLastMatchCode(party);
+  const player = getMatchPlayer(matchCode, playerId);
+  if (!player) {
+    socket.disconnect(true);
+    return;
+  }
 
   socket.data = {
-    ...socket.data, // https://github.com/socketio/socket.io-admin-ui/issues/55
+    ...socket.data,
     matchCode,
     playerId: player.id,
   };
 
   socket.onAny((event) => {
     const match = getMatchByCode(getPartyLastMatchCode(party));
-    if (!match) return;
+    if (!match || !match.started || match.winner !== null) return;
 
     if (event === ClientToServerEvent.MOVEMENT) {
       setupMatchStaleGameTimer(party, match, io);
@@ -194,12 +268,26 @@ function setupClientToServerEvents(
   socket: AppSocket,
   io: AppServer
 ) {
+  const allowEvent = createSocketRateLimiter();
+
   socket.on(ClientToServerEvent.MOVEMENT, (movement, callback) => {
-    const match = getPartyActiveMatch(party.code)!;
+    const safeCallback =
+      typeof callback === "function" ? callback : () => undefined;
+
+    if (!allowEvent()) {
+      safeCallback({ success: false, card: null, nextCard: null });
+      return;
+    }
+
+    if (!isValidMovementPayload(movement)) {
+      safeCallback({ success: false, card: null, nextCard: null });
+      return;
+    }
+
+    const match = getPartyActiveMatch(party.code);
 
     if (!match) {
-      console.error("Could not find active match for party", party.code);
-      callback({
+      safeCallback({
         success: false,
         card: null,
         nextCard: null,
@@ -207,10 +295,21 @@ function setupClientToServerEvents(
       return;
     }
 
-    const currentPlayer = getMatchPlayer(match.code, currentPlayerId)!;
+    const currentPlayer = getMatchPlayer(match.code, currentPlayerId);
+    if (!currentPlayer) {
+      safeCallback({
+        success: false,
+        card: null,
+        nextCard: null,
+      });
+      return;
+    }
 
     const { isMovementValid, newSequences, card, nextCard } =
-      testAndApplyMatchPlayerMovement(match.code, currentPlayer.id, movement);
+      testAndApplyMatchPlayerMovement(match.code, currentPlayer.id, {
+        row: movement.row,
+        col: movement.col,
+      });
 
     if (isMovementValid && card) {
       setupMatchTurnTimer(party, match, io);
@@ -219,7 +318,9 @@ function setupClientToServerEvents(
       io.to(party.code).emit(
         ServerToClientEvent.PLAYER_MOVEMENT,
         {
-          ...movement,
+          playerId: currentPlayer.id,
+          row: movement.row,
+          col: movement.col,
           newSequences,
           card,
           team: currentPlayer.team,
@@ -228,72 +329,97 @@ function setupClientToServerEvents(
       );
     }
 
-    callback({
+    safeCallback({
       success: isMovementValid,
       card,
       nextCard,
     });
 
     // After notifying the client, check if the game is over.
-
     if (
-      currentPlayer &&
       match.matchState &&
       newSequences.length > 0 &&
       match.matchState.teamSequenceCount[currentPlayer.team] >= 2
     ) {
       cleanupMatch(party, match, io, currentPlayer.team);
-      return;
     }
   });
 
   socket.on(ClientToServerEvent.START_GAME, async (callback) => {
-    const match = getPartyActiveMatch(party.code)!;
-    let didStart = false;
+    const safeCallback =
+      typeof callback === "function" ? callback : () => undefined;
+
+    if (!allowEvent()) {
+      return safeCallback(false, null);
+    }
+
+    const match = getPartyActiveMatch(party.code);
+    if (!match || match.started) {
+      return safeCallback(false, null);
+    }
+
+    if (currentPlayerId !== match.owner.id) {
+      return safeCallback(false, MatchCouldNotStartReason.notOwner);
+    }
 
     const matchHasValidTeams = testTeamsLayout(match.players);
+    if (!matchHasValidTeams) {
+      return safeCallback(false, MatchCouldNotStartReason.invalidLayout);
+    }
 
-    if (currentPlayerId !== match.owner.id)
-      return callback(didStart, MatchCouldNotStartReason.notOwner);
+    const started = startMatch(match.code);
+    if (!started || !match.matchState) {
+      return safeCallback(false, null);
+    }
 
-    if (!matchHasValidTeams)
-      return callback(didStart, MatchCouldNotStartReason.invalidLayout);
-
-    startMatch(match.code);
     setupMatchTurnTimer(party, match, io);
     setupMatchStaleGameTimer(party, match, io);
 
     const matchState = match.matchState;
-    if (!!matchState) {
-      didStart = true;
+    const sockets = await io.in(party.code).fetchSockets();
 
-      const sockets = await io.in(party.code).fetchSockets();
+    sockets.forEach((neighbouringSocket) => {
+      neighbouringSocket.emit(
+        ServerToClientEvent.PARTY_STATE,
+        matchState.boardState,
+        matchState.playerHands[neighbouringSocket.data.playerId],
+        matchState.currentTurn,
+        match.winner
+      );
+    });
 
-      sockets.forEach((neighbouringSocket) => {
-        neighbouringSocket.emit(
-          ServerToClientEvent.PARTY_STATE,
-          matchState.boardState,
-          matchState.playerHands[neighbouringSocket.data.playerId],
-          matchState.currentTurn,
-          match.winner
-        );
-      });
-    }
-
-    callback(didStart, null);
+    safeCallback(true, null);
   });
 
   socket.on(ClientToServerEvent.NEW_MATCH, async (mode, callback) => {
-    const oldMatch = getPartyLastMatch(party.code)!;
-    let didStart = false;
+    const safeCallback =
+      typeof callback === "function" ? callback : () => undefined;
 
-    const currentPlayer = getMatchPlayer(oldMatch.code, currentPlayerId)!;
+    if (!allowEvent() || !isValidNewMatchMode(mode)) {
+      return safeCallback(false, null);
+    }
 
-    if (currentPlayerId !== oldMatch.owner.id)
-      return callback(didStart, NewMatchCouldNotStartReason.notOwner);
+    const oldMatch = getPartyLastMatch(party.code);
+    if (!oldMatch || oldMatch.winner === null) {
+      return safeCallback(false, null);
+    }
+
+    const currentPlayer = getMatchPlayer(oldMatch.code, currentPlayerId);
+    if (!currentPlayer || currentPlayerId !== oldMatch.owner.id) {
+      return safeCallback(false, NewMatchCouldNotStartReason.notOwner);
+    }
+
+    if (mode === PartyNewMatchMode.FAST_REMATCH) {
+      const matchHasValidTeams = testTeamsLayout(oldMatch.players);
+      if (!matchHasValidTeams) {
+        return safeCallback(false, NewMatchCouldNotStartReason.invalidLayout);
+      }
+    }
 
     const match = createNewPartyMatch(party.code, currentPlayer, mode);
-    if (!match) return callback(didStart, null);
+    if (!match) {
+      return safeCallback(false, null);
+    }
 
     io.to(party.code).emit(ServerToClientEvent.PARTY_NEW_MATCH, mode);
 
@@ -308,20 +434,15 @@ function setupClientToServerEvents(
     );
 
     if (mode === PartyNewMatchMode.FAST_REMATCH) {
-      const matchHasValidTeams = testTeamsLayout(oldMatch.players);
+      const started = startMatch(match.code);
+      if (!started || !match.matchState) {
+        return safeCallback(false, null);
+      }
 
-      if (!matchHasValidTeams)
-        return callback(didStart, NewMatchCouldNotStartReason.invalidLayout);
-
-      startMatch(match.code);
       setupMatchTurnTimer(party, match, io);
       setupMatchStaleGameTimer(party, match, io);
 
       const matchState = match.matchState;
-      if (!matchState) {
-        return callback(didStart, null);
-      }
-
       const sockets = await io.in(party.code).fetchSockets();
 
       sockets.forEach((neighbouringSocket) => {
@@ -335,22 +456,24 @@ function setupClientToServerEvents(
       });
     }
 
-    didStart = true;
-    callback(didStart, null);
+    safeCallback(true, null);
   });
 
   socket.on(ClientToServerEvent.MOVE_PLAYER_TO_TEAM, (playerId, team) => {
-    const match = getPartyActiveMatch(party.code);
+    if (!allowEvent()) return;
+    if (typeof playerId !== "string" || !isValidTeam(team)) return;
 
-    if (!match) {
-      console.error("Could not find active match for party", party.code);
+    const match = getPartyActiveMatch(party.code);
+    if (!match || match.started) {
       return;
     }
 
-    const currentPlayer = getMatchPlayer(match.code, currentPlayerId)!;
+    const currentPlayer = getMatchPlayer(match.code, currentPlayerId);
+    if (!currentPlayer) return;
     if (!currentPlayer.isOwner && playerId !== currentPlayer.id) return;
 
-    movePlayerToTeam(match.code, playerId, team);
+    const moved = movePlayerToTeam(match.code, playerId, team);
+    if (!moved) return;
 
     io.to(party.code).emit(
       ServerToClientEvent.PARTY_PLAYERS_UPDATED,
@@ -360,29 +483,41 @@ function setupClientToServerEvents(
 }
 
 function setupMatchTurnTimer(party: Party, match: Match, io: AppServer) {
-  if (match.code in matchCodeToTurnTimer) {
-    clearTimeout(matchCodeToTurnTimer[match.code]);
-    delete matchCodeToTurnTimer[match.code];
+  const existing = matchCodeToTurnTimer.get(match.code);
+  if (existing) {
+    clearTimeout(existing);
+    matchCodeToTurnTimer.delete(match.code);
   }
 
-  matchCodeToTurnTimer[match.code] = setTimeout(() => {
-    const nextTurn = nextMatchTurn(match.code);
+  const timer = setTimeout(() => {
+    if (match.winner !== null || !match.matchState) {
+      matchCodeToTurnTimer.delete(match.code);
+      return;
+    }
 
+    const nextTurn = nextMatchTurn(match.code);
     io.to(party.code).emit(ServerToClientEvent.TURN_TIMEOUT, nextTurn);
     setupMatchTurnTimer(party, match, io);
   }, match.config.turnTimeLimitSeconds * 1000);
+
+  timer.unref();
+  matchCodeToTurnTimer.set(match.code, timer);
 }
 
 function setupMatchStaleGameTimer(party: Party, match: Match, io: AppServer) {
-  if (match.code in matchCodeToStaleGameTimer) {
-    clearTimeout(matchCodeToStaleGameTimer[match.code]);
-    delete matchCodeToStaleGameTimer[match.code];
+  const existing = matchCodeToStaleGameTimer.get(match.code);
+  if (existing) {
+    clearTimeout(existing);
+    matchCodeToStaleGameTimer.delete(match.code);
   }
 
-  matchCodeToStaleGameTimer[match.code] = setTimeout(
+  const timer = setTimeout(
     () => cleanupMatch(party, match, io),
     MAX_MATCH_TIME_SECONDS * 1000
   );
+
+  timer.unref();
+  matchCodeToStaleGameTimer.set(match.code, timer);
 }
 
 function cleanupMatch(
@@ -393,13 +528,16 @@ function cleanupMatch(
 ) {
   setMatchWinner(match.code, winner);
   io.to(party.code).emit(ServerToClientEvent.MATCH_FINISHED, winner);
-  // deleteMatch(match.code);
 
-  // Clear turn timer.
-  clearTimeout(matchCodeToTurnTimer[match.code]);
-  delete matchCodeToTurnTimer[match.code];
+  const turnTimer = matchCodeToTurnTimer.get(match.code);
+  if (turnTimer) {
+    clearTimeout(turnTimer);
+    matchCodeToTurnTimer.delete(match.code);
+  }
 
-  // Disconnect all sockets in the room.
-  // TODO: Make this work with parties.
-  // io.to(party.code).disconnectSockets();
+  const staleTimer = matchCodeToStaleGameTimer.get(match.code);
+  if (staleTimer) {
+    clearTimeout(staleTimer);
+    matchCodeToStaleGameTimer.delete(match.code);
+  }
 }

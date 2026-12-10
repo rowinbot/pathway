@@ -13,7 +13,7 @@ export async function joinParty(code: string) {
   const { data } = await ClientAPI.post<{
     party: Party;
     partyJoinStatus: PartyJoinStatus;
-  }>(`/party/join/${code}`);
+  }>(`/party/join/${encodeURIComponent(code)}`);
 
   return data;
 }

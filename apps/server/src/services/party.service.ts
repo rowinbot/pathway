@@ -1,37 +1,69 @@
+import crypto from "crypto";
 import { Match, MatchPlayer, PartyJoinStatus, Player, TeamI } from "game-logic";
 import { Party, PartyNewMatchMode } from "game-logic/party";
+import { generateSecureCode } from "@/utils/security";
 import {
   createMatch,
+  deleteMatch,
   getMatchByCode,
   getMatchPlayer,
   newMatchPlayerObj,
 } from "./match.service";
 import { getPlayer } from "./player.service";
 
-const codeToParty = {} as Record<Party["code"], Party>;
+const MAX_PARTIES = 5_000;
+const MAX_PLAYERS_PER_MATCH = 12;
+const MAX_HISTORICAL_MATCHES_PER_PARTY = 20;
+const PARTY_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 
-export function createParty(owner: Player): Party {
+const codeToParty = new Map<Party["code"], Party>();
+const partyLastActivity = new Map<Party["code"], number>();
+
+export function createParty(owner: Player): Party | null {
+  const now = Date.now();
+  if (codeToParty.size >= MAX_PARTIES) {
+    cleanupStaleParties(now);
+    if (codeToParty.size >= MAX_PARTIES) {
+      return null;
+    }
+  }
+
+  const partyCode = generateUniquePartyCode();
+  if (!partyCode) {
+    return null;
+  }
+
+  const publicOwner: Player = {
+    id: owner.id,
+    nickname: owner.nickname,
+  };
+
   const match = createMatch({
-    ...owner,
+    ...publicOwner,
     team: TeamI.One,
     isOwner: true,
     isConnected: true,
   });
 
+  if (!match) {
+    return null;
+  }
+
   const party: Party = {
-    code: generatePartyCode(),
+    code: partyCode,
     matchesCodes: [match.code],
-    ownerPlayerId: owner.id,
-    players: [owner],
+    ownerPlayerId: publicOwner.id,
+    players: [publicOwner],
   };
 
-  codeToParty[party.code] = party;
+  codeToParty.set(party.code, party);
+  partyLastActivity.set(party.code, now);
 
   return party;
 }
 
 export function getPartyByCode(partyCode: string): Party | null {
-  return codeToParty[partyCode] ?? null;
+  return codeToParty.get(partyCode) ?? null;
 }
 
 export function getPartyLastMatchCode(party: Party) {
@@ -48,7 +80,7 @@ export function getPartyLastMatch(partyCode: string): Match | null {
 export function getPartyActiveMatch(partyCode: string): Match | null {
   const lastMatch = getPartyLastMatch(partyCode);
 
-  if (!lastMatch || lastMatch?.winner) return null;
+  if (!lastMatch || lastMatch.winner !== null) return null;
 
   return lastMatch;
 }
@@ -68,8 +100,12 @@ export function createNewPartyMatch(
     return null;
   }
 
-  const newMatch = createMatch(owner);
-  let nextPlayers = [...activeMatch.players];
+  const newMatch = createMatch({ ...owner });
+  if (!newMatch) {
+    return null;
+  }
+
+  let nextPlayers = activeMatch.players.map((p) => ({ ...p }));
 
   if (mode === PartyNewMatchMode.SHUFFLE) {
     nextPlayers = shuffleMatchPlayerTeams(nextPlayers);
@@ -80,21 +116,27 @@ export function createNewPartyMatch(
 
   party.matchesCodes.push(newMatch.code);
 
+  // Trim old match history from memory to prevent unbounded growth.
+  while (party.matchesCodes.length > MAX_HISTORICAL_MATCHES_PER_PARTY) {
+    const oldestCode = party.matchesCodes.shift();
+    if (oldestCode) {
+      deleteMatch(oldestCode);
+    }
+  }
+
+  partyLastActivity.set(partyCode, Date.now());
+
   return newMatch;
 }
 
 export function shuffleMatchPlayerTeams(original: MatchPlayer[]) {
-  const array = original.slice();
-  let currentIndex = array.length,
-    randomIndex;
+  const array = original.map((p) => ({ ...p }));
+  let currentIndex = array.length;
 
-  // While there remain elements to shuffle.
-  while (currentIndex > 0) {
-    // Pick a remaining element.
-    randomIndex = Math.floor(Math.random() * currentIndex);
+  while (currentIndex > 1) {
+    const randomIndex = crypto.randomInt(0, currentIndex);
     currentIndex--;
 
-    // And swap it with the current element.
     [array[currentIndex].team, array[randomIndex].team] = [
       array[randomIndex].team,
       array[currentIndex].team,
@@ -115,6 +157,8 @@ export function joinParty(partyCode: string, player: Player): PartyJoinStatus {
     return PartyJoinStatus.NOT_FOUND;
   }
 
+  partyLastActivity.set(partyCode, Date.now());
+
   const matchPlayer = getMatchPlayer(matchCode, player.id);
 
   // Re-join
@@ -126,7 +170,7 @@ export function joinParty(partyCode: string, player: Player): PartyJoinStatus {
     return PartyJoinStatus.BUSY;
   }
 
-  if (Object.keys(match.players).length < 12 - 1) {
+  if (match.players.length < MAX_PLAYERS_PER_MATCH) {
     match.players.push(newMatchPlayerObj(player, match));
     return PartyJoinStatus.SUCCESS;
   }
@@ -142,6 +186,8 @@ export function updatePartyPlayerConnected(
   const player = getPlayer(playerId);
   const party = getPartyByCode(partyCode);
   if (!player || !party) return null;
+
+  partyLastActivity.set(partyCode, Date.now());
 
   party.players = party.players.filter((p) => p.id !== playerId);
   party.players.push(player);
@@ -162,10 +208,37 @@ export function updatePartyPlayerConnected(
   }
 }
 
-// Utilities below 👇
+export function cleanupStaleParties(now = Date.now()): number {
+  let removed = 0;
+  for (const [code, lastSeen] of partyLastActivity.entries()) {
+    if (now - lastSeen > PARTY_IDLE_TTL_MS) {
+      const party = codeToParty.get(code);
+      if (party) {
+        for (const matchCode of party.matchesCodes) {
+          deleteMatch(matchCode);
+        }
+      }
+      codeToParty.delete(code);
+      partyLastActivity.delete(code);
+      removed++;
+    }
+  }
+  return removed;
+}
 
-function generatePartyCode() {
-  const rand = Math.random() + 1; // to avoid 0
+export function resetPartyStore(): void {
+  codeToParty.clear();
+  partyLastActivity.clear();
+}
 
-  return "P-" + rand.toString(36).substring(2, 6).toLocaleUpperCase(); // e.g P-PZB2
+// Utilities
+
+function generateUniquePartyCode(): string | null {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const code = generateSecureCode("P", 4);
+    if (!codeToParty.has(code)) {
+      return code;
+    }
+  }
+  return null;
 }

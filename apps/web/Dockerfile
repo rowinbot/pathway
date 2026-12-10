@@ -1,63 +1,52 @@
-# syntax = docker/dockerfile:1
+# syntax=docker/dockerfile:1
 
-# Adjust NODE_VERSION as desired
-ARG NODE_VERSION=18.12.1
-FROM node:${NODE_VERSION}-slim as base
+ARG NODE_VERSION=24-slim
+FROM node:${NODE_VERSION} AS base
 
-LABEL fly_launch_runtime="NodeJS"
-
-RUN mkdir -p /app/apps/web
-
-# NodeJS app lives here
 WORKDIR /app/apps/web
-
-
-# Set production environment
 ENV NODE_ENV=production
 
-# Throw-away build stage to reduce size of final image
-FROM base as build
+FROM base AS build
 
-# Install packages needed to build node modules
-RUN apt-get update -qq && \
-    apt-get install -y python-is-python3 pkg-config build-essential 
+RUN corepack enable && corepack prepare pnpm@9.1.4 --activate
 
-RUN npm i -g pnpm
-
-# Copy pnpm workspace configuration
-COPY --link ./pnpm-lock.yaml /app
-COPY --link ./pnpm-workspace.yaml /app
-
-# Copy package.json from related workspace packages
+COPY --link ./package.json /app/package.json
+COPY --link ./pnpm-lock.yaml /app/pnpm-lock.yaml
+COPY --link ./pnpm-workspace.yaml /app/pnpm-workspace.yaml
 COPY --link ./packages/game-logic/package.json /app/packages/game-logic/package.json
 COPY --link ./packages/tsconfig/package.json /app/packages/tsconfig/package.json
-COPY --link ./apps/web/package.json .
-COPY --link ./package.json /app
+COPY --link ./apps/web/package.json /app/apps/web/package.json
 
-# Install node modules
-RUN pnpm install --production=false
+RUN pnpm install --frozen-lockfile --prod=false
 
-# Copy application code
-COPY --link ./apps/web .
-
+COPY --link ./apps/web /app/apps/web
 COPY --link ./packages/game-logic /app/packages/game-logic
 COPY --link ./packages/tsconfig /app/packages/tsconfig
 
-# Build Stage - Environment variables
-ENV PUBLIC_SERVER_API_URL "https://pathway-api.rowinbot.com"
-ENV PUBLIC_SERVER_SOCKET_URL "wss://pathway-api.rowinbot.com"
+ARG PUBLIC_SERVER_API_URL=https://pathway-api.rowinbot.com
+ARG PUBLIC_SERVER_SOCKET_URL=wss://pathway-api.rowinbot.com
+ENV PUBLIC_SERVER_API_URL=${PUBLIC_SERVER_API_URL}
+ENV PUBLIC_SERVER_SOCKET_URL=${PUBLIC_SERVER_SOCKET_URL}
 
-# Build application
 RUN pnpm build
+RUN pnpm prune --prod
 
-# Remove development dependencies
-RUN pnpm prune --production
+FROM base AS runtime
 
-# Final stage for app image
-FROM base
+COPY --from=build --chown=node:node /app /app
 
-# Copy built application
-COPY --from=build /app /app
+ARG PUBLIC_SERVER_API_URL=https://pathway-api.rowinbot.com
+ARG PUBLIC_SERVER_SOCKET_URL=wss://pathway-api.rowinbot.com
+ENV PUBLIC_SERVER_API_URL=${PUBLIC_SERVER_API_URL}
+ENV PUBLIC_SERVER_SOCKET_URL=${PUBLIC_SERVER_SOCKET_URL}
+ENV WEB_BIND_HOST=0.0.0.0
+ENV WEB_PORT=8080
+ENV TRUST_PROXY=1
 
-# Start the server by default, this can be overwritten at runtime
-CMD [ "npm", "run", "start" ]
+USER node
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.WEB_PORT || 8080) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "server.mjs"]
